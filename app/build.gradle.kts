@@ -20,7 +20,7 @@ android {
         applicationId = "com.autotube.car"
         minSdk = 29
         targetSdk = 34
-        versionCode = 11
+        versionCode = 12
         versionName = "2.6.1"
     }
 

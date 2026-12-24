@@ -101,6 +101,11 @@ class Prefs(ctx: Context) {
         get() = p.getInt("syncDelayMs", 300).coerceIn(0, 1000)
         set(v) = p.edit().putInt("syncDelayMs", v.coerceIn(0, 1000)).apply()
 
+    /** Auto lip sync: measure the real audio delay with the phone microphone and adjust the delay. */
+    var syncAuto: Boolean
+        get() = p.getBoolean("syncAuto", false)
+        set(v) = p.edit().putBoolean("syncAuto", v).apply()
+
     /** Newest version on GitHub ("2.7"), last checked at [updateChecked]; null = none newer / unknown. */
     var latestVersion: String?
         get() = p.getString("latestVersion", null)

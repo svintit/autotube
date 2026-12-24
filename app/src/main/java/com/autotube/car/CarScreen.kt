@@ -1,17 +1,24 @@
 package com.autotube.car
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTimestamp
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.AttributeSet
 import android.util.Log
@@ -151,6 +158,17 @@ class CarScreen(
     private var appliedTextZoom = -1
     /** Audio delay (ms) last pushed into the YouTube page; -1 = not yet. */
     private var appliedSyncMs = -1
+
+    // ---- Auto lip sync (microphone measurement) ----
+    private var autoMeasuring = false
+    private var autoMeasureGen = 0
+    private var autoNextAt = 0L
+    private var autoStable = 0
+    private var autoMiss = 0
+    private var autoLastOn = false
+    private data class SyncVote(val ms: Int, val at: Long)
+    private val autoVotes = ArrayList<SyncVote>()
+    private var autoApplying = false
 
     /** Video page that already went to full screen by itself (so leaving full screen sticks). */
     private var autoFullUrl: String? = null
@@ -659,6 +677,10 @@ class CarScreen(
                 autoFullUrl = url
                 main.post { if (!destroyed && !fullMode) setFull(true) }
             }
+            if (p) {
+                // First auto lip-sync check a few seconds after playback starts.
+                autoNextAt = SystemClock.elapsedRealtime() + 2500
+            }
             if (carLike) {
                 if (p) { updateMediaInfo(); main.removeCallbacks(mediaTick); main.postDelayed(mediaTick, 1000) }
                 CarMedia.setPlaying(p)
@@ -797,13 +819,242 @@ class CarScreen(
         if (inCar) CarLog.add(context, "audio delay $ms ms")
     }
 
-    /** The phone's audio-delay slider should reach the car quickly while tuning. */
+    /**
+     * Pushes the phone's audio-delay changes into the page quickly (manual slider) and runs the
+     * auto lip-sync schedule: while a YouTube video plays and auto is on, measure the real delay
+     * with the phone microphone about every 12–60 s and adjust the delay when it shifts.
+     */
     private val syncTick: Runnable = object : Runnable {
         override fun run() {
             if (destroyed) return
+            val autoOn = prefs.syncAuto
+            if (autoOn != autoLastOn) {
+                autoLastOn = autoOn
+                autoVotes.clear(); autoStable = 0; autoMiss = 0
+                autoNextAt = if (autoOn) SystemClock.elapsedRealtime() + 2500 else 0
+            }
             val ms = prefs.syncDelayMs
-            if (ms != appliedSyncMs) applySyncDelay(ms)
+            if (ms != appliedSyncMs) {
+                applySyncDelay(ms)
+                // A manual move (not written by auto) starts the vote count fresh.
+                if (!autoApplying && prefs.syncAuto) { autoVotes.clear(); autoStable = 0 }
+            }
+            maybeAutoMeasure()
             main.postDelayed(this, SYNC_MS)
+        }
+    }
+
+    private fun setDelayFromAuto(ms: Int) {
+        val v = ms.coerceIn(0, 1000)
+        autoApplying = true
+        try {
+            prefs.syncDelayMs = v
+            applySyncDelay(v)
+        } finally { autoApplying = false }
+    }
+
+    private fun autoLog(msg: String) {
+        Log.d(TAG, msg)
+        if (inCar) CarLog.add(context, msg)
+    }
+
+    private fun maybeAutoMeasure() {
+        if (destroyed || autoMeasuring || !prefs.syncAuto) return
+        val now = SystemClock.elapsedRealtime()
+        if (autoNextAt == 0L) { autoNextAt = now + 2500; return }
+        if (now < autoNextAt) return
+        if (!playing) return
+        if (Service.forUrl(web.url) != Service.YOUTUBE) return
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            autoNextAt = now + 30000
+            return
+        }
+        startAutoMeasure()
+    }
+
+    private fun startAutoMeasure() {
+        autoMeasuring = true
+        val gen = ++autoMeasureGen
+        autoLog("auto sync: measuring")
+        web.evaluateJavascript("window.__atSync&&window.__atSync.measure($AUTO_MEAS_SEC)", null)
+        main.postDelayed({
+            if (gen == autoMeasureGen && autoMeasuring) {
+                autoMeasuring = false
+                onAutoResult(org.json.JSONObject().put("err", "timeout"))
+            }
+        }, (AUTO_MEAS_SEC + 14) * 1000L)
+    }
+
+    /** Result of one measurement from the page: {ms, conf, ratio, ok, split} or {err}. */
+    private fun onAutoResult(o: org.json.JSONObject) {
+        autoMeasuring = false
+        if (destroyed || !prefs.syncAuto) return
+        val now = SystemClock.elapsedRealtime()
+        val err = o.optString("err", "")
+        if (err.isNotEmpty()) {
+            if (err == "microphone silenced") {
+                autoNextAt = now + 10000
+            } else {
+                autoMiss++
+                if (autoMiss >= 3) autoVotes.clear()
+                autoNextAt = now + minOf(60000L, 3000L shl minOf(autoMiss - 1, 5))
+            }
+            autoLog("auto sync: no result ($err), retry in ${(autoNextAt - now) / 1000} s")
+            return
+        }
+        val ms = o.optInt("ms", -1)
+        val conf = o.optDouble("conf", 0.0)
+        val ratio = o.optDouble("ratio", 0.0)
+        val split = o.optBoolean("split", false)
+        val ok = o.optBoolean("ok", false) || (conf >= 0.4 && split)
+        val edge = o.optBoolean("edge", false)
+        if (ms < 0 || edge || !ok) {
+            autoMiss++
+            if (autoMiss >= 3) autoVotes.clear()
+            autoNextAt = now + minOf(60000L, 3000L shl minOf(autoMiss - 1, 5))
+            autoLog("auto sync: unreliable ${ms} ms (conf=$conf ratio=$ratio split=$split), retry in ${(autoNextAt - now) / 1000} s")
+            return
+        }
+        autoMiss = 0
+        val current = prefs.syncDelayMs
+        // Votes expire after 2 minutes so stale measurements from a previous connection can't count.
+        autoVotes.removeAll { now - it.at > 120_000L }
+        autoVotes.add(SyncVote(ms, now))
+        while (autoVotes.size > 6) autoVotes.removeAt(0)
+        var changed = false
+        var pending = false
+        if (Math.abs(ms - current) <= AUTO_NEAR_MS) {
+            val group = autoVotes.filter { Math.abs(it.ms - ms) <= AUTO_AGREE_MS }.map { it.ms }.sorted()
+            if (group.size >= 2) {
+                val med = medianInt(group)
+                if (Math.abs(med - current) > AUTO_FINE_MS) {
+                    setDelayFromAuto(med)
+                    autoVotes.clear(); autoVotes.addAll(group.map { SyncVote(it, now) })
+                    autoStable = 0; changed = true
+                    autoLog("auto sync: tuned $current → $med ms (median of ${group.size})")
+                } else {
+                    autoVotes.removeAll { v -> Math.abs(v.ms - current) > AUTO_NEAR_MS && now - v.at > 20_000L }
+                    autoStable++
+                    autoLog("auto sync: confirmed $current ms (median ${medianInt(group)})")
+                }
+            } else {
+                autoStable++
+                autoLog("auto sync: confirmed $current ms ($ms)")
+            }
+        } else {
+            val cand = autoVotes.filter { Math.abs(it.ms - ms) <= AUTO_AGREE_MS }.map { it.ms }.sorted()
+            if (cand.size >= 2) {
+                val med = medianInt(cand)
+                autoVotes.clear(); autoVotes.addAll(cand.map { SyncVote(it, now) })
+                setDelayFromAuto(med)
+                autoStable = 0; changed = true
+                autoLog("auto sync: changed $current → $med ms (${cand.size} measurements)")
+            } else {
+                autoStable = 0
+                pending = true
+                autoLog("auto sync: candidate $ms ms (1/2), checking again")
+            }
+        }
+        autoNextAt = now + when {
+            changed || pending -> 2500L
+            autoStable >= 4 -> 60000L
+            autoStable >= 2 -> 30000L
+            else -> 12000L
+        }
+    }
+
+    private fun medianInt(a: List<Int>): Int {
+        if (a.isEmpty()) return 0
+        val s = a.sorted()
+        val n = s.size
+        return if (n % 2 == 1) s[n / 2] else Math.round((s[n / 2 - 1] + s[n / 2]) / 2.0).toInt()
+    }
+
+    /** Starts the native microphone recording; the loudness curve goes back to the page's measure(). */
+    private fun startMicRecording(seconds: Double) {
+        if (destroyed) return
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            deliverMic(org.json.JSONObject().put("err", "no microphone permission").toString()); return
+        }
+        val secs = seconds.coerceIn(3.0, 15.0)
+        Thread({
+            val json = try { recordMic(secs) } catch (e: Exception) {
+                org.json.JSONObject().put("err", "microphone error").toString()
+            }
+            main.post { if (!destroyed) deliverMic(json) }
+        }, "autotube-mic").start()
+    }
+
+    private fun deliverMic(json: String) {
+        web.evaluateJavascript("window.__atSync&&window.__atSync._mic($json)", null)
+    }
+
+    /**
+     * Records the phone microphone with AudioRecord (no audio focus taken, so playback keeps going;
+     * getUserMedia would pause media in Android Auto). Returns only a loudness curve: RMS every
+     * 10 ms and the epoch time of its first sample. Nothing is saved or sent anywhere.
+     */
+    private fun recordMic(seconds: Double): String {
+        val sr = 16000
+        val binMs = 10
+        val bin = sr * binMs / 1000
+        val bins = Math.round(seconds * 1000 / binMs).toInt()
+        val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuf <= 0) return org.json.JSONObject().put("err", "microphone unavailable").toString()
+        var rec: AudioRecord? = null
+        try {
+            rec = AudioRecord(MediaRecorder.AudioSource.MIC, sr, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, sr / 2))
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                return org.json.JSONObject().put("err", "microphone busy").toString()
+            }
+            rec.startRecording()
+            val buf = ShortArray(bin)
+            val env = DoubleArray(bins)
+            var firstReadNano = 0L
+            var tsFrame = -1L
+            var tsNano = 0L
+            val ats = AudioTimestamp()
+            val deadline = System.nanoTime() + (bins.toLong() * binMs + 3000) * 1_000_000L
+            for (i in 0 until bins) {
+                var got = 0
+                while (got < bin) {
+                    if (System.nanoTime() > deadline) {
+                        return org.json.JSONObject().put("err", "microphone stalled").toString()
+                    }
+                    val n = rec.read(buf, got, bin - got)
+                    if (n <= 0) return org.json.JSONObject().put("err", "microphone read error $n").toString()
+                    got += n
+                }
+                if (i == 0) firstReadNano = System.nanoTime()
+                var sum = 0.0
+                for (s in buf) { val v = s / 32768.0; sum += v * v }
+                env[i] = Math.sqrt(sum / bin)
+                if (tsFrame < 0 && i >= 20 && rec.getTimestamp(ats, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                    tsFrame = ats.framePosition; tsNano = ats.nanoTime
+                }
+            }
+            val readNano = firstReadNano - binMs * 1_000_000L
+            var t0Nano = if (tsFrame >= 0) tsNano - Math.round(tsFrame * 1e9 / sr) else readNano
+            if (Math.abs(t0Nano - readNano) > 300_000_000L) t0Nano = readNano
+            val t0 = System.currentTimeMillis() - (System.nanoTime() - t0Nano) / 1e6
+            val sb = StringBuilder(env.size * 8 + 64)
+            sb.append("{\"t0\":").append(String.format(java.util.Locale.ROOT, "%.1f", t0))
+            sb.append(",\"dev\":\"phone mic\",\"ts\":").append(tsFrame >= 0)
+            sb.append(",\"env\":[")
+            for (i in env.indices) {
+                if (i > 0) sb.append(',')
+                sb.append(String.format(java.util.Locale.ROOT, "%.4f", env[i]))
+            }
+            sb.append("]}")
+            return sb.toString()
+        } catch (e: SecurityException) {
+            return org.json.JSONObject().put("err", "no microphone permission").toString()
+        } catch (e: Exception) {
+            return org.json.JSONObject().put("err", "microphone error").toString()
+        } finally {
+            try { rec?.stop() } catch (e: Exception) {}
+            try { rec?.release() } catch (e: Exception) {}
         }
     }
 
@@ -1081,6 +1332,10 @@ class CarScreen(
             val ms = prefs.syncDelayMs
             view.evaluateJavascript("window.__atSync&&window.__atSync.set($ms)", null)
             appliedSyncMs = ms
+            // A measurement that belonged to the previous page can never come back: let a new one
+            // start soon after this page begins playing.
+            if (autoMeasuring) { autoMeasuring = false; autoMeasureGen++ }
+            autoNextAt = SystemClock.elapsedRealtime() + 3000
         }
 
         override fun onReceivedError(view: WebView, req: WebResourceRequest, err: android.webkit.WebResourceError) {
@@ -1188,6 +1443,19 @@ class CarScreen(
             if (!destroyed && YouTubeLinks.isWatchPage(prefs.lastUrl)) prefs.lastTime = seconds
         }.let { }
 
+        /** Auto lip sync: the page asks for a microphone recording of [seconds] seconds. */
+        @JavascriptInterface
+        fun startMic(seconds: Double) = main.post {
+            if (!destroyed) startMicRecording(seconds)
+        }.let { }
+
+        /** Auto lip sync: measurement result from the page (JSON: {ms, conf, ratio, ok, split} or {err}). */
+        @JavascriptInterface
+        fun onSyncMeasured(json: String?) = main.post {
+            if (destroyed || json == null) return@post
+            try { onAutoResult(org.json.JSONObject(json)) } catch (e: Exception) { Log.w(TAG, "auto sync result: $e") }
+        }.let { }
+
         /** Start page: its search box. */
         @JavascriptInterface
         fun openAddress() = main.post { if (!destroyed && !locked) openAddress("") }.let { }
@@ -1238,6 +1506,10 @@ class CarScreen(
         private const val TAG = "CarScreen"
         private const val RECHECK_MS = 3000L
         private const val SYNC_MS = 700L
+        private const val AUTO_MEAS_SEC = 6
+        private const val AUTO_AGREE_MS = 50
+        private const val AUTO_NEAR_MS = 60
+        private const val AUTO_FINE_MS = 20
         private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
         private const val BG = 0xFF0F0F0F.toInt()
@@ -1596,6 +1868,168 @@ class CarScreen(
                 if (capturing && video) place();
               }
 
+              // ---- Auto lip sync: microphone measurement ----
+              // Reference = the video's own sound (captureStream; playback is not changed). The phone
+              // microphone records what comes out of the car's speakers through native AudioRecord
+              // (getUserMedia would make Android Auto pause the video). Both become loudness curves
+              // (RMS every 10 ms); cross-correlation gives how late the speakers are, i.e. how much
+              // to hold the picture back. Only loudness values cross the bridge; no audio is saved.
+              var BIN_MS = 10, MAX_LAG_MS = 1000, measuring = false, measGen = 0, micCb = null;
+
+              // Loudness changes: log(RMS) minus a moving average (~0.5 s), so steady noise is ignored.
+              function prep(e) {
+                var L = e.length, lg = new Float64Array(L), ps = new Float64Array(L + 1), out = new Float64Array(L), W = 25, i;
+                for (i = 0; i < L; i++) { lg[i] = Math.log(e[i] + 1e-4); ps[i + 1] = ps[i] + lg[i]; }
+                for (i = 0; i < L; i++) {
+                  var a = Math.max(0, i - W), b = Math.min(L, i + W + 1);
+                  out[i] = lg[i] - (ps[b] - ps[a]) / (b - a);
+                }
+                return out;
+              }
+
+              // Correlation peak on bins iStart..iEnd of prepared curves a, b. hb = hint in bins.
+              function peakAt(a, b, shift, iStart, iEnd, maxLag, hb) {
+                var cs = [], lag, i;
+                for (lag = 0; lag <= maxLag; lag++) {
+                  var sab = 0, saa = 0, sbb = 0;
+                  for (i = iStart; i <= iEnd; i++) {
+                    var j = i + shift + lag, j0 = Math.floor(j), f = j - j0;
+                    var x = a[i], y = b[j0] * (1 - f) + b[j0 + 1] * f;
+                    sab += x * y; saa += x * x; sbb += y * y;
+                  }
+                  cs.push(saa && sbb ? sab / Math.sqrt(saa * sbb) : 0);
+                }
+                var top = 0;
+                for (lag = 1; lag <= maxLag; lag++) if (cs[lag] > cs[top]) top = lag;
+                var best = top;
+                if (hb != null) {
+                  var lo = Math.max(0, Math.round(hb - 8)), hi = Math.min(maxLag, Math.round(hb + 8)), loc = lo;
+                  for (lag = lo + 1; lag <= hi; lag++) if (cs[lag] > cs[loc]) loc = lag;
+                  var isPeak = (loc === 0 || cs[loc] >= cs[loc - 1]) && (loc === maxLag || cs[loc] >= cs[loc + 1]);
+                  if (lo <= hi && isPeak && Math.abs(loc - top) > 5 && cs[loc] > 0 && cs[loc] >= 0.95 * cs[top]) best = loc;
+                }
+                var second = 0;
+                for (lag = 0; lag <= maxLag; lag++) if (Math.abs(lag - best) > 5 && cs[lag] > second) second = cs[lag];
+                var off = 0;
+                if (best > 0 && best < maxLag) {
+                  var y0 = cs[best - 1], y1 = cs[best], y2 = cs[best + 1], d = y0 - 2 * y1 + y2;
+                  if (d < 0) off = 0.5 * (y0 - y2) / d;
+                }
+                var conf = cs[best], ratio = second > 0 ? conf / second : 9;
+                var res = { ms: Math.round((best + off) * BIN_MS), conf: Math.round(conf * 100) / 100,
+                  ratio: Math.round(ratio * 100) / 100, ok: conf >= 0.25 && ratio >= 1.25 };
+                if (best !== top) res.kept = true;
+                return res;
+              }
+
+              // refE starts at r0, micE at m0 (epoch ms), both every BIN_MS. parts > 1 also correlates
+              // each half separately, so a rhythmic song can be checked for agreeing halves.
+              function correlate(refE, r0, micE, m0, parts, hint) {
+                var maxLag = Math.round(MAX_LAG_MS / BIN_MS), shift = (r0 - m0) / BIN_MS;
+                var iStart = Math.max(0, Math.ceil(-shift));
+                var iEnd = Math.min(refE.length - 1, Math.floor(micE.length - 2 - shift - maxLag));
+                var N = iEnd - iStart + 1;
+                if (N < 200) return { err: 'recording too short' };
+                var loud = 0, i;
+                for (i = 0; i < refE.length; i++) loud = Math.max(loud, refE[i]);
+                if (loud < 0.003) return { err: 'video too quiet' };
+                var a = prep(refE), b = prep(micE);
+                var hb = hint != null && hint >= 0 ? hint / BIN_MS : null;
+                var res = peakAt(a, b, shift, iStart, iEnd, maxLag, hb);
+                if (parts > 1) {
+                  var len = Math.floor(N / parts);
+                  res.parts = [];
+                  for (var k = 0; k < parts; k++) {
+                    res.parts.push(peakAt(a, b, shift, iStart + k * len, iStart + (k + 1) * len - 1, maxLag, hb));
+                  }
+                }
+                return res;
+              }
+
+              function reportMeasured(obj) {
+                try { if (window.AutoTube && AutoTube.onSyncMeasured) AutoTube.onSyncMeasured(JSON.stringify(obj)); } catch (e) {}
+              }
+
+              function measure(secs) {
+                if (measuring) return;
+                secs = Math.max(3, Math.min(15, +secs || 6));
+                if (!video || video.paused) { reportMeasured({ err: 'no video playing' }); return; }
+                var pl = document.querySelector('.html5-video-player');
+                if (pl && (pl.classList.contains('ad-showing') || pl.classList.contains('ad-interrupting'))) {
+                  reportMeasured({ err: 'ad' }); return;
+                }
+                if (!window.AutoTube || !AutoTube.startMic) { reportMeasured({ err: 'no app bridge' }); return; }
+                var ref = null;
+                try {
+                  var cs = video.captureStream ? video.captureStream() : null;
+                  var at = cs && cs.getAudioTracks ? cs.getAudioTracks() : null;
+                  if (at && at.length) {
+                    ref = new MediaStream([at[0]]);
+                  } else if (cs && cs.getTracks) cs.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
+                } catch (e) { ref = null; }
+                if (!ref) { reportMeasured({ err: 'cannot capture audio' }); return; }
+                var ac;
+                try { ac = new (window.AudioContext || window.webkitAudioContext)(); }
+                catch (e) { ref.getTracks().forEach(function (t) { try { t.stop(); } catch (x) {} }); reportMeasured({ err: 'audio context' }); return; }
+                var sr = ac.sampleRate || 48000, binN = Math.round(sr * BIN_MS / 1000);
+                var epochOff = Date.now() - performance.now();
+                var refE = [], acc = 0, n = 0, samples = 0, r0perf = Infinity;
+                var proc = null, timer = 0, watchdog = 0, refDone = false, micRes = null, finished = false;
+                var my = ++measGen;
+                function cleanup() {
+                  measuring = false; micCb = null;
+                  clearTimeout(timer); clearTimeout(watchdog);
+                  try { if (proc) proc.disconnect(); } catch (e) {}
+                  try { ref.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+                  try { ac.close(); } catch (e) {}
+                }
+                function report(r) {
+                  if (finished || my !== measGen) return;
+                  finished = true; cleanup();
+                  if (r && r.err) { reportMeasured({ err: String(r.err) }); return; }
+                  var out = { ms: r.ms, conf: r.conf, ratio: r.ratio, ok: !!r.ok, edge: r.ms <= 0 || r.ms >= MAX_LAG_MS };
+                  if (r.parts && r.parts.length) {
+                    out.split = r.parts.every(function (h) { return (h.ok || h.conf >= 0.4) && Math.abs(h.ms - r.ms) <= 35; });
+                    out.parts = r.parts.map(function (h) { return h.ms; });
+                  }
+                  reportMeasured(out);
+                }
+                function finish() {
+                  if (finished || !refDone || !micRes) return;
+                  if (micRes.err) { report({ err: micRes.err }); return; }
+                  var env = micRes.env || [], allZero = env.length > 0, i;
+                  for (i = 0; i < env.length; i++) if (env[i] !== 0) { allZero = false; break; }
+                  if (allZero) { report({ err: 'microphone silenced' }); return; }
+                  var r = correlate(refE, epochOff + r0perf, env, micRes.t0, 2, D);
+                  if (r.err) { report({ err: r.err }); return; }
+                  report(r);
+                }
+                measuring = true;
+                micCb = function (res) { micRes = res || { err: 'empty reply' }; finish(); };
+                watchdog = setTimeout(function () { report({ err: 'timeout' }); }, secs * 1000 + 12000);
+                var src = ac.createMediaStreamSource(ref);
+                proc = ac.createScriptProcessor(4096, 1, 1);
+                proc.onaudioprocess = function (ev) {
+                  var d = ev.inputBuffer.getChannelData(0);
+                  samples += d.length;
+                  // Start time of this block; callbacks can be late, so take the earliest estimate.
+                  r0perf = Math.min(r0perf, performance.now() - samples / sr * 1000);
+                  if (refDone) return;
+                  for (var i = 0; i < d.length; i++) {
+                    acc += d[i] * d[i];
+                    if (++n === binN) { refE.push(Math.sqrt(acc / n)); acc = 0; n = 0; }
+                  }
+                };
+                var mute = ac.createGain(); mute.gain.value = 0; // processor must be connected, but silent
+                src.connect(proc); proc.connect(mute); mute.connect(ac.destination);
+                ac.resume().then(function () {
+                  if (finished) return;
+                  try { AutoTube.startMic(secs + 1.5); }
+                  catch (e) { report({ err: 'mic start failed' }); return; }
+                  timer = setTimeout(function () { refDone = true; finish(); }, secs * 1000);
+                }).catch(function (e) { report({ err: 'audio start failed' }); });
+              }
+
               var api = {
                 set: function (ms) {
                   ms = Math.max(0, Math.min(2000, Math.round(+ms || 0)));
@@ -1606,7 +2040,9 @@ class CarScreen(
                   return D;
                 },
                 get: function () { return D; },
-                refresh: function () { geomKey = ''; geomAt = 0; if (capturing) { place(); wake(); } }
+                refresh: function () { geomKey = ''; geomAt = 0; if (capturing) { place(); wake(); } },
+                measure: function (secs) { measure(secs); },
+                _mic: function (res) { if (micCb) micCb(res); }
               };
               window.__atSync = api;
               setInterval(tick, TICK);

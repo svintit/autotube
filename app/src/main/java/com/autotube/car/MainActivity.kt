@@ -70,6 +70,10 @@ class MainActivity : Activity() {
     private lateinit var lockSwitch: Switch
     private lateinit var adListStatus: TextView
     private lateinit var updateButton: Button
+    private lateinit var syncValue: TextView
+    private lateinit var syncBar: SeekBar
+    private lateinit var autoSyncSwitch: Switch
+    private lateinit var autoSyncStatus: TextView
     @Volatile private var adListUpdating = false
     private val shizukuListener = rikka.shizuku.Shizuku.OnRequestPermissionResultListener { code, result ->
         if (code == REQ_SHIZUKU) runOnUiThread {
@@ -193,33 +197,42 @@ class MainActivity : Activity() {
 
             divider()
             // Lip sync: hold video frames back by this many ms to match the car's audio buffer.
-            val syncValue = text("", 15f, bold = true).pad()
-            fun showSync(ms: Int) {
-                syncValue.text = if (ms <= 0) "Audio delay: off (0 ms)" else "Audio delay: $ms ms"
-            }
-            showSync(prefs.syncDelayMs)
+            syncValue = text(syncLabel(prefs.syncDelayMs), 15f, bold = true).pad()
             addView(syncValue)
-            val initialSync = (prefs.syncDelayMs / 10).coerceIn(0, 100)
-            val syncBar = SeekBar(this@MainActivity).apply {
+            syncBar = SeekBar(this@MainActivity).apply {
                 max = 100
-                progress = initialSync
+                progress = (prefs.syncDelayMs / 10).coerceIn(0, 100)
                 layoutParams = LinearLayout.LayoutParams(MATCH, WRAP)
             }
             syncBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser) showSync(progress * 10)
+                    if (fromUser) syncValue.text = syncLabel(progress * 10)
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {
                     prefs.syncDelayMs = (seekBar?.progress ?: 0) * 10
-                    showSync(prefs.syncDelayMs)
+                    syncValue.text = syncLabel(prefs.syncDelayMs)
                 }
             })
             addView(syncBar)
-            addView(text("Holds the picture back so lips match the car's speakers (0 = off). Tune it while " +
-                "someone is talking: raise it until the voice catches up with the lips. Over USB usually " +
-                "100–300 ms; wireless usually 300–600 ms. Changes reach the car within a second.",
+            addView(text("Holds the picture back so lips match the car's speakers (0 = off). With auto lip sync " +
+                "off, tune it while someone is talking: raise it until the voice catches up with the lips. " +
+                "Over USB usually 100–300 ms; wireless usually 300–600 ms. Changes reach the car within a second.",
                 13f, color = muted).pad())
+            autoSyncSwitch = switch("Auto lip sync (measure with the microphone)", prefs.syncAuto) { on ->
+                if (!on) {
+                    prefs.syncAuto = false
+                    refresh()
+                } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    prefs.syncAuto = true
+                    refresh()
+                } else {
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+                }
+            }
+            addView(autoSyncSwitch)
+            autoSyncStatus = text("", 13f, color = muted).pad()
+            addView(autoSyncStatus)
 
             divider()
             addView(label("Button bar side"))
@@ -448,6 +461,21 @@ class MainActivity : Activity() {
         changeAppButton.text = "Use a different app (${apps.size} installed)"
         changeAppButton.visibility = if (apps.size > 1) View.VISIBLE else View.GONE
         adsSwitch.isChecked = prefs.skipAds
+        autoSyncSwitch.isChecked = prefs.syncAuto
+        val micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        autoSyncStatus.text = when {
+            prefs.syncAuto && micOk -> "Auto lip sync is on: while a video plays, the phone listens through its " +
+                "microphone for a few seconds and adjusts the delay to match the car's speakers. Only loudness " +
+                "levels are kept in memory — nothing is recorded, saved or sent."
+            prefs.syncAuto && !micOk -> "Microphone permission is missing, so auto lip sync can't measure. " +
+                "Turn the switch off and on to allow it."
+            else -> "Auto lip sync is off: the slider above is used as a fixed delay. With a wireless adapter " +
+                "the delay can change, so auto is recommended."
+        }
+        if (!syncBar.isPressed) {
+            syncBar.progress = (prefs.syncDelayMs / 10).coerceIn(0, 100)
+            syncValue.text = syncLabel(prefs.syncDelayMs)
+        }
         carStatus.text = if (Bridge.carScreenOpen) "Car screen is open: links play right away"
         else "Car screen is closed: a sent link waits and plays when you open AutoTube in the car"
 
@@ -581,11 +609,20 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun syncLabel(ms: Int): String =
+        (if (ms <= 0) "Audio delay: off (0 ms)" else "Audio delay: $ms ms") + (if (prefs.syncAuto) " (auto)" else "")
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
         if (requestCode == REQ_LOC && results.isNotEmpty() && results[0] == PackageManager.PERMISSION_GRANTED &&
             !DriveGuard.hasBackgroundLocation(this)) {
             askLocation() // second step: "all the time"
+        }
+        if (requestCode == REQ_MIC) {
+            val granted = results.isNotEmpty() && results[0] == PackageManager.PERMISSION_GRANTED
+            prefs.syncAuto = granted
+            toast(if (granted) "Auto lip sync on: it will measure each video in the car"
+            else "Microphone permission denied: auto lip sync stays off")
         }
         refresh()
     }
@@ -757,6 +794,7 @@ class MainActivity : Activity() {
         private const val REQ_BG_LOC = 3
         private const val REQ_SHIZUKU = 4
         private const val REQ_NOTIF = 5
+        private const val REQ_MIC = 6
         const val EXTRA_SETUP = "com.autotube.car.SETUP"
     }
 }

@@ -7,6 +7,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- The car pop-up "tap to show the video" (Android Auto shows it as a car notification). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Auto lip sync: the phone microphone hears the car's speakers for a few seconds to measure
+         the real audio delay. Only a loudness curve is kept in memory; nothing is recorded or sent. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Driving lock: phone GPS speed decides when video must be hidden. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
