@@ -21,6 +21,16 @@ Android Auto doesn't let you watch videos, even when the car is parked and you'r
 
 > Unofficial app: not made by, endorsed by or affiliated with Google, YouTube, Amazon or Android Auto.
 
+## 🔧 Fork changes (this build)
+
+Personal fork of upstream `debkol35/autotube` v2.6.1 (same package name `com.autotube.car`, same Share → "Play in car (AutoTube)" flow, new signing key):
+
+- **Lip sync — Audio delay (ms).** Phone app → *Car screen* → *Audio delay* slider (0–1000 ms, step 10, default 300; 0 = off). On YouTube pages the car screen injects a small script that keeps the `<video>` playing normally and shows its frames on a canvas delayed by that amount, matching Android Auto's audio buffer. Works in normal and AutoTube full-screen mode; turns itself off if frames can't be copied. Only injected on youtube.com pages.
+- **Safer Google sign-in.** *Sign in to YouTube (optional, e.g. Premium)* opens a hardened WebView: Google/YouTube HTTPS pages only, no JavaScript bridge, no injected scripts, no request interception, no logging, file/content access and mixed content off, Safe Browsing on, form saving off, remote debugging off. If Google rejects the embedded browser ("browser or app may not be secure"), it retries once with a desktop Chrome user agent; a button in the top bar toggles mobile/desktop. The car WebView never loads Google sign-in pages (it has the page JS bridge) — those are redirected to the clean phone sign-in screen.
+- **Ads with Premium.** Once signed in with a Premium account inside the app, YouTube serves no ads (the existing "Skip YouTube ads" toggle stays as a fallback).
+- **No upstream update offers.** Upstream AutoTube APKs are signed with a different key and can't install over this fork, so update checks are disabled; rebuild/install this fork to update.
+- Build: `JAVA_HOME=<jdk17> ./gradlew assembleRelease` (signing reads `keystore/keystore.properties`, git-ignored).
+
 ## ✨ Highlights
 
 | | |

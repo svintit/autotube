@@ -149,6 +149,8 @@ class CarScreen(
     private val errorText = TextView(ctx)
     private var failedUrl: String? = null
     private var appliedTextZoom = -1
+    /** Audio delay (ms) last pushed into the YouTube page; -1 = not yet. */
+    private var appliedSyncMs = -1
 
     /** Video page that already went to full screen by itself (so leaving full screen sticks). */
     private var autoFullUrl: String? = null
@@ -527,6 +529,7 @@ class CarScreen(
         guard.start()
         onDriveState(guard.state)
         main.postDelayed(recheck, RECHECK_MS)
+        main.postDelayed(syncTick, SYNC_MS)
         val pending = prefs.takePending()
         val last = prefs.lastUrl
         val url = when {
@@ -786,6 +789,24 @@ class CarScreen(
 
     private var lastDriveState = guard.state
 
+    /** Pushes the phone's audio-delay setting into the YouTube page (only YouTube pages get JS). */
+    private fun applySyncDelay(ms: Int) {
+        appliedSyncMs = ms
+        if (Service.forUrl(web.url) != Service.YOUTUBE) return
+        web.evaluateJavascript("window.__atSync&&window.__atSync.set($ms)", null)
+        if (inCar) CarLog.add(context, "audio delay $ms ms")
+    }
+
+    /** The phone's audio-delay slider should reach the car quickly while tuning. */
+    private val syncTick: Runnable = object : Runnable {
+        override fun run() {
+            if (destroyed) return
+            val ms = prefs.syncDelayMs
+            if (ms != appliedSyncMs) applySyncDelay(ms)
+            main.postDelayed(this, SYNC_MS)
+        }
+    }
+
     /** Picks up setup done on the phone while this screen is open (notice, location, services). */
     private val recheck: Runnable = object : Runnable {
         override fun run() {
@@ -947,11 +968,38 @@ class CarScreen(
     }
 
     private inner class Client : WebViewClient() {
+        /** Google's sign-in pages must never load in the car WebView (it exposes a JS bridge). */
+        private fun isGoogleAccountsUrl(url: String?): Boolean {
+            if (url == null) return false
+            val u = try { Uri.parse(url) } catch (e: Exception) { return false }
+            val h = u.host?.lowercase() ?: return false
+            if (h == "accounts.google.com" || h == "accounts.youtube.com") return true
+            return (h == "google.com" || h.endsWith(".google.com")) && (u.path ?: "").startsWith("/accounts")
+        }
+
+        /** Open Google sign-in in its own clean phone WebView (SignInActivity), not in the car. */
+        private fun sendSignInToPhone() {
+            if (locked) return
+            toast("Sign in on the phone: Apps on the car screen → Sign in to YouTube")
+            try {
+                val i = Intent(context, SignInActivity::class.java)
+                    .putExtra(SignInActivity.EXTRA_SERVICE, Service.YOUTUBE.id)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(i)
+            } catch (e: Exception) { Log.w(TAG, "open sign-in", e) }
+        }
+
         override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
             val u = req.url
             when (u.scheme?.lowercase()) {
                 "http", "https" -> {
                     if (!req.isForMainFrame) return false
+                    // Never load Google's sign-in pages in the car WebView: it has the AutoTube JS
+                    // bridge and page scripts. Sign in on the phone in the clean SignInActivity.
+                    if (isGoogleAccountsUrl(u.toString())) {
+                        main.post { sendSignInToPhone() }
+                        return true
+                    }
                     // Browser: don't follow redirects / taps to ad and pop-up domains.
                     if (adBlockOn && pageIsWeb && AdBlock.isBlocked(u.host)) {
                         blocked.incrementAndGet()
@@ -996,23 +1044,43 @@ class CarScreen(
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
+            if (isGoogleAccountsUrl(url ?: view.url)) {
+                // Defense in depth: tiny page scripts or the JS bridge on Google's sign-in page.
+                main.post { if (isGoogleAccountsUrl(web.url)) load(YouTubeLinks.HOME) }
+                return
+            }
             if (carLike) view.evaluateJavascript(JS_KEEP_VISIBLE, null)
             view.evaluateJavascript(JS_INIT, null)
             if (fullMode) view.evaluateJavascript("$JS_FIT(true)", null)
             if (adBlockOn && pageIsWeb) view.evaluateJavascript("$JS_STYLE('autotube-adcss', ${JSONObject.quote(AdBlock.CSS)})", null)
+            installSync(view, url)
             remember(url)
             updateAddressBar()
             updateMediaInfo()
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+            if (isGoogleAccountsUrl(url ?: view.url)) {
+                main.post { if (isGoogleAccountsUrl(web.url)) load(YouTubeLinks.HOME) }
+                return
+            }
             // YouTube is a single-page app: most navigation never fires onPageFinished.
             if (carLike) view.evaluateJavascript(JS_KEEP_VISIBLE, null)
             view.evaluateJavascript(JS_INIT, null)
             if (fullMode) view.evaluateJavascript("$JS_FIT(true)", null)
+            installSync(view, url)
             remember(url)
             updateAddressBar()
             updateMediaInfo()
+        }
+
+        /** Lip-sync only ever runs on YouTube pages (never on sign-in or other sites). */
+        private fun installSync(view: WebView, url: String?) {
+            if (Service.forUrl(url ?: view.url) != Service.YOUTUBE) return
+            view.evaluateJavascript(JS_SYNC_INSTALL, null)
+            val ms = prefs.syncDelayMs
+            view.evaluateJavascript("window.__atSync&&window.__atSync.set($ms)", null)
+            appliedSyncMs = ms
         }
 
         override fun onReceivedError(view: WebView, req: WebResourceRequest, err: android.webkit.WebResourceError) {
@@ -1169,6 +1237,7 @@ class CarScreen(
     companion object {
         private const val TAG = "CarScreen"
         private const val RECHECK_MS = 3000L
+        private const val SYNC_MS = 700L
         private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
         private const val BG = 0xFF0F0F0F.toInt()
@@ -1297,11 +1366,252 @@ class CarScreen(
               s.textContent =
                 'html,body{overflow:hidden!important;background:#000!important}' +
                 'body *{visibility:hidden!important}' +
-                'video{visibility:visible!important;position:fixed!important;left:0!important;top:0!important;' +
+                'video,#at-sync-canvas{visibility:visible!important}' +
+                'video{position:fixed!important;left:0!important;top:0!important;' +
                 'width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;' +
                 'z-index:2147483647!important;background:#000!important;object-fit:contain!important;margin:0!important;transform:none!important}' +
+                // The lip-sync canvas (when active) covers the video and fills the screen too.
+                '#at-sync-canvas{position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;' +
+                'z-index:2147483647!important;pointer-events:none!important}' +
                 '*:has(video){transform:none!important;filter:none!important;contain:none!important;will-change:auto!important;overflow:visible!important}';
             })
+        """.trimIndent()
+
+        /**
+         * Lip sync for YouTube: the <video> keeps playing and sounding normally, while its frames
+         * are copied into a queue and drawn onto a <canvas> placed over the video `delayMs` later.
+         * Android Auto buffers audio on its way to the car, so the sound arrives after the picture;
+         * holding the picture back lines the lips up with the sound. Only injected on YouTube
+         * pages (never on Google sign-in or other sites). Idempotent: safe to evaluate again.
+         * API: window.__atSync.set(ms) / .get() / .refresh().
+         * Technique inspired by xFermaTube (GPL-3.0).
+         */
+        private val JS_SYNC_INSTALL = """
+            (function(){
+              if (window.__atSync) return;
+              if (!/(^|\.)youtube\.com$/.test(location.hostname) && !/(^|\.)youtu\.be$/.test(location.hostname)) return;
+              var D = 0, MAXW = 1280, MAXP = 3, GMS = 250, CMIN = 30, MAXQ = 200, TICK = 400;
+              var video = null, canvas = null, ctx = null, queue = [], shown = null;
+              var capturing = false, vfcId = 0, rafId = 0, gen = 0, pending = 0, pendingAt = 0;
+              var lastT = 0, lastVfcAt = 0, capMt = -1, geom = null, geomKey = '', geomAt = 0, capW = MAXW;
+              var opacity = '', redraw = false, fails = 0, noDelay = false;
+
+              function pick() {
+                var vs = document.getElementsByTagName('video'), best = null, bs = -1;
+                for (var i = 0; i < vs.length; i++) {
+                  var e = vs[i];
+                  if (!(e.currentSrc || e.src)) continue;
+                  var r = e.getBoundingClientRect();
+                  var s = r.width * r.height * (e === video ? 4 : 1) * (e.paused ? 0.5 : 2);
+                  if (s > bs) { bs = s; best = e; }
+                }
+                return best;
+              }
+
+              function close(bmp) { try { if (bmp && bmp.close) bmp.close(); } catch (e) {} }
+
+              function flush() {
+                gen++;
+                for (var i = 0; i < queue.length; i++) close(queue[i].bmp);
+                queue = [];
+                lastT = 0; capMt = -1;
+                close(shown); shown = null;
+                redraw = true;
+              }
+
+              function setOpacity(v) { if (opacity !== v) { opacity = v; if (canvas) canvas.style.opacity = v; } }
+
+              function place() {
+                var parent = video && video.parentElement;
+                if (!parent) return;
+                if (!canvas) {
+                  canvas = document.createElement('canvas');
+                  canvas.id = 'at-sync-canvas';
+                  ctx = canvas.getContext('2d', { alpha: false });
+                  canvas.style.cssText = 'pointer-events:none!important;background:#000;display:none';
+                }
+                if (canvas.parentElement !== parent || canvas.previousElementSibling !== video) {
+                  video.insertAdjacentElement('afterend', canvas);
+                  geomKey = ''; geomAt = 0;
+                }
+                // Same stacking level as the video, so YouTube's own controls stay on top.
+                var cs = getComputedStyle(video), zi = cs.zIndex;
+                canvas.style.zIndex = (zi && zi !== 'auto') ? zi : 'auto';
+              }
+
+              function updateGeom(now) {
+                if (!video || !canvas || now - geomAt < GMS) return;
+                geomAt = now;
+                var cs = getComputedStyle(video), g;
+                if (cs.position === 'fixed') {
+                  var b = video.getBoundingClientRect();
+                  g = { pos: 'fixed', left: b.left, top: b.top, width: b.width, height: b.height };
+                } else {
+                  g = { pos: 'absolute', left: video.offsetLeft, top: video.offsetTop, width: video.offsetWidth, height: video.offsetHeight };
+                }
+                if (!(g.width > 1 && g.height > 1)) { geom = null; return; }
+                g.cover = cs.objectFit === 'cover';
+                var k = Math.min(window.devicePixelRatio || 1, MAXW / Math.max(1, g.width));
+                g.cw = Math.max(1, Math.round(g.width * k));
+                g.ch = Math.max(1, Math.round(g.height * k));
+                var key = [g.pos, g.left, g.top, g.width, g.height, g.cw, g.ch, g.cover].join(',');
+                geom = g;
+                if (key === geomKey) return;
+                geomKey = key;
+                var s = canvas.style;
+                s.setProperty('position', g.pos, 'important');
+                s.setProperty('left', g.left + 'px', 'important');
+                s.setProperty('top', g.top + 'px', 'important');
+                s.setProperty('width', g.width + 'px', 'important');
+                s.setProperty('height', g.height + 'px', 'important');
+                if (canvas.width !== g.cw || canvas.height !== g.ch) { canvas.width = g.cw; canvas.height = g.ch; }
+                redraw = true;
+                capW = Math.max(160, Math.min(MAXW, g.cw));
+              }
+
+              function onFrame(now, meta) {
+                if (!capturing || !video) return;
+                lastVfcAt = performance.now();
+                if (video.requestVideoFrameCallback) vfcId = video.requestVideoFrameCallback(onFrame);
+                if (D <= 0 || !video.videoWidth || video.paused) return;
+                var nowMs = performance.now();
+                if (pending >= MAXP) {
+                  if (nowMs - pendingAt > 1500) { pending = 0; gen++; } else return;
+                }
+                var w = Math.min(video.videoWidth, capW);
+                var h = Math.round(video.videoHeight * w / video.videoWidth);
+                var t = (meta && meta.expectedDisplayTime) || now || nowMs;
+                if (!(t > nowMs - 1000 && t < nowMs + 1000)) t = nowMs;
+                var mt = meta ? meta.mediaTime : video.currentTime;
+                if (mt > capMt && (mt - capMt) * 1000 / (video.playbackRate || 1) < CMIN) return;
+                if (mt < capMt) capMt = -1;
+                capMt = mt;
+                var g0 = gen;
+                if (pending === 0) pendingAt = nowMs;
+                pending++;
+                var pr;
+                try {
+                  pr = createImageBitmap(video, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' });
+                } catch (e) { pending = Math.max(0, pending - 1); copyFailed(); return; }
+                pr.then(function (bmp) {
+                  pending = Math.max(0, pending - 1);
+                  fails = 0;
+                  if (!capturing || g0 !== gen || t <= lastT) { close(bmp); return; }
+                  lastT = t;
+                  queue.push({ bmp: bmp, t: t });
+                  while (queue.length > MAXQ) close(queue.shift().bmp);
+                  wake();
+                }, function () {
+                  pending = Math.max(0, pending - 1);
+                  copyFailed();
+                });
+              }
+
+              function copyFailed() {
+                if (++fails > 45 && !noDelay) { noDelay = true; flush(); if (capturing) stop(); }
+              }
+
+              function idle() {
+                return !video || ((video.paused || video.ended) && !queue.length && pending === 0 && !(redraw && shown));
+              }
+
+              function wake() { if (capturing && !rafId) rafId = requestAnimationFrame(draw); }
+
+              function draw(now) {
+                rafId = requestAnimationFrame(draw);
+                drawFrame(now);
+                if (idle()) { cancelAnimationFrame(rafId); rafId = 0; }
+              }
+
+              function drawFrame(now) {
+                if (!video || !canvas) return;
+                now = now || performance.now();
+                var pnow = performance.now();
+                if (capturing && !video.paused && video.readyState >= 3 && pnow - lastVfcAt > 1500) {
+                  try { video.cancelVideoFrameCallback(vfcId); } catch (e) {}
+                  lastVfcAt = pnow;
+                  if (video.requestVideoFrameCallback) vfcId = video.requestVideoFrameCallback(onFrame);
+                }
+                updateGeom(now);
+                if (!geom) return;
+                if (!shown) setOpacity('0');
+                if (D <= 0) return;
+                var due = performance.now() - D, pk = null;
+                while (queue.length && queue[0].t <= due) {
+                  if (pk) close(pk.bmp);
+                  pk = queue.shift();
+                }
+                if (pk) { close(shown); shown = pk; }
+                else if (!(redraw && shown)) return;
+                redraw = false;
+                setOpacity('1');
+                var cw = geom.cw, ch = geom.ch, bw = shown.bmp.width, bh = shown.bmp.height;
+                var sc = geom.cover ? Math.max(cw / bw, ch / bh) : Math.min(cw / bw, ch / bh);
+                var dw = bw * sc, dh = bh * sc;
+                if (dw < cw || dh < ch) { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cw, ch); }
+                ctx.drawImage(shown.bmp, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+              }
+
+              function onSeek() { if (!capturing) return; flush(); wake(); }
+
+              function hook(v) {
+                if (!v || v.__atSyncHooked) return;
+                v.__atSyncHooked = true;
+                v.addEventListener('seeking', onSeek);
+                v.addEventListener('emptied', onSeek);
+                v.addEventListener('play', wake);
+                v.addEventListener('playing', wake);
+                v.addEventListener('pause', wake);
+              }
+
+              function start() {
+                if (!video || D <= 0 || noDelay || capturing) return;
+                if (!video.requestVideoFrameCallback || !window.createImageBitmap) return;
+                place();
+                if (!canvas) return;
+                capturing = true;
+                canvas.style.display = 'block';
+                geomKey = ''; geomAt = 0; lastVfcAt = performance.now(); capMt = -1; fails = 0;
+                vfcId = video.requestVideoFrameCallback(onFrame);
+                wake();
+              }
+
+              function stop() {
+                capturing = false;
+                if (video && vfcId) { try { video.cancelVideoFrameCallback(vfcId); } catch (e) {} }
+                vfcId = 0;
+                if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+                flush();
+                if (canvas) { canvas.style.display = 'none'; canvas.style.opacity = ''; }
+                opacity = ''; geom = null; geomKey = '';
+              }
+
+              function tick() {
+                var v = pick();
+                if (v !== video) {
+                  stop();
+                  video = v;
+                  if (video) { hook(video); if (D > 0) start(); }
+                }
+                if (capturing && video) place();
+              }
+
+              var api = {
+                set: function (ms) {
+                  ms = Math.max(0, Math.min(2000, Math.round(+ms || 0)));
+                  if (ms === D) { if (ms > 0 && video && !capturing && !noDelay) start(); return D; }
+                  D = ms;
+                  if (capturing) stop();
+                  if (D > 0) { tick(); start(); }
+                  return D;
+                },
+                get: function () { return D; },
+                refresh: function () { geomKey = ''; geomAt = 0; if (capturing) { place(); wake(); } }
+              };
+              window.__atSync = api;
+              setInterval(tick, TICK);
+              tick();
+            })()
         """.trimIndent()
 
         private val JS_SET_INPUT = """

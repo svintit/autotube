@@ -22,6 +22,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -188,6 +189,36 @@ class MainActivity : Activity() {
             addView(text("Video ads are muted, fast-forwarded and skipped; ad cards are hidden.", 13f, color = muted).pad())
             addView(switch("Start videos in full screen", prefs.autoFull) { prefs.autoFull = it })
             addView(text("A YouTube video fills AutoTube's whole area as soon as it plays. Tap it for the controls.",
+                13f, color = muted).pad())
+
+            divider()
+            // Lip sync: hold video frames back by this many ms to match the car's audio buffer.
+            val syncValue = text("", 15f, bold = true).pad()
+            fun showSync(ms: Int) {
+                syncValue.text = if (ms <= 0) "Audio delay: off (0 ms)" else "Audio delay: $ms ms"
+            }
+            showSync(prefs.syncDelayMs)
+            addView(syncValue)
+            val initialSync = (prefs.syncDelayMs / 10).coerceIn(0, 100)
+            val syncBar = SeekBar(this@MainActivity).apply {
+                max = 100
+                progress = initialSync
+                layoutParams = LinearLayout.LayoutParams(MATCH, WRAP)
+            }
+            syncBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) showSync(progress * 10)
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    prefs.syncDelayMs = (seekBar?.progress ?: 0) * 10
+                    showSync(prefs.syncDelayMs)
+                }
+            })
+            addView(syncBar)
+            addView(text("Holds the picture back so lips match the car's speakers (0 = off). Tune it while " +
+                "someone is talking: raise it until the voice catches up with the lips. Over USB usually " +
+                "100–300 ms; wireless usually 300–600 ms. Changes reach the car within a second.",
                 13f, color = muted).pad())
 
             divider()

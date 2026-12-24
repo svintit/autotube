@@ -92,6 +92,15 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("autoFull", false)
         set(v) = p.edit().putBoolean("autoFull", v).apply()
 
+    /**
+     * Lip sync: how many milliseconds to hold the picture back so it lines up with the sound
+     * leaving the car's speakers. Android Auto buffers audio on its way to the car, so the sound
+     * arrives after the picture unless the player delays the video. 0 = off. Range 0..1000.
+     */
+    var syncDelayMs: Int
+        get() = p.getInt("syncDelayMs", 300).coerceIn(0, 1000)
+        set(v) = p.edit().putInt("syncDelayMs", v.coerceIn(0, 1000)).apply()
+
     /** Newest version on GitHub ("2.7"), last checked at [updateChecked]; null = none newer / unknown. */
     var latestVersion: String?
         get() = p.getString("latestVersion", null)
