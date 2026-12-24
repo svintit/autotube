@@ -4,8 +4,8 @@
 # Usage: tools/install-adb.sh [adb-serial]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export JAVA_HOME="${JAVA_HOME:-/Users/traian/android-build/jdk-17/Contents/Home}"
-export ANDROID_HOME="${ANDROID_HOME:-/Users/traian/android-build/sdk}"
+export JAVA_HOME="${JAVA_HOME:-$HOME/android-build/jdk-17/Contents/Home}"
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/android-build/sdk}"
 ./gradlew assembleRelease --console=plain
 APK="$HOME/.autotube-build/app/outputs/apk/release/app-release.apk"
 DEV="${1:-}"
