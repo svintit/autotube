@@ -106,6 +106,20 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("syncAuto", false)
         set(v) = p.edit().putBoolean("syncAuto", v).apply()
 
+    /**
+     * Learned correction for auto lip sync (ms): added to the raw microphone measurement. It is
+     * learned when the user moves the manual slider while auto is on: whatever still looks in sync
+     * by eye/ear becomes the target, so the phone's own audio/mic latency is compensated.
+     */
+    var syncBiasMs: Int
+        get() = p.getInt("syncBiasMs", 0).coerceIn(-800, 800)
+        set(v) = p.edit().putInt("syncBiasMs", v.coerceIn(-800, 800)).apply()
+
+    /** Last raw microphone measurement (ms, before correction); -1 = none yet. */
+    var syncLastRawMs: Int
+        get() = p.getInt("syncLastRawMs", -1)
+        set(v) = p.edit().putInt("syncLastRawMs", v).apply()
+
     /** Newest version on GitHub ("2.7"), last checked at [updateChecked]; null = none newer / unknown. */
     var latestVersion: String?
         get() = p.getString("latestVersion", null)

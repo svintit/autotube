@@ -169,6 +169,8 @@ class CarScreen(
     private data class SyncVote(val ms: Int, val at: Long)
     private val autoVotes = ArrayList<SyncVote>()
     private var autoApplying = false
+    /** Manual value chosen before any raw measurement was known; becomes the learned target on the next one. */
+    private var autoManualTarget = -1
 
     /** Video page that already went to full screen by itself (so leaving full screen sticks). */
     private var autoFullUrl: String? = null
@@ -831,13 +833,36 @@ class CarScreen(
             if (autoOn != autoLastOn) {
                 autoLastOn = autoOn
                 autoVotes.clear(); autoStable = 0; autoMiss = 0
+                if (!autoOn) autoManualTarget = -1
                 autoNextAt = if (autoOn) SystemClock.elapsedRealtime() + 2500 else 0
             }
             val ms = prefs.syncDelayMs
             if (ms != appliedSyncMs) {
                 applySyncDelay(ms)
-                // A manual move (not written by auto) starts the vote count fresh.
-                if (!autoApplying && prefs.syncAuto) { autoVotes.clear(); autoStable = 0 }
+                if (!autoApplying && prefs.syncAuto) {
+                    // The user moved the slider while auto is on: learn the correction between the
+                    // raw microphone measurement and what actually looks in sync by eye/ear. Future
+                    // auto targets are raw + bias, so auto keeps tracking shifts without fighting
+                    // the manual tuning.
+                    val rawVotes = autoVotes.map { it.ms }
+                    val lastRaw = prefs.syncLastRawMs
+                    val newBias: Int? = when {
+                        rawVotes.isNotEmpty() -> ms - medianInt(rawVotes)
+                        lastRaw >= 0 -> ms - lastRaw
+                        else -> null
+                    }
+                    if (newBias != null) {
+                        prefs.syncBiasMs = newBias
+                        autoManualTarget = -1
+                        autoLog("auto sync: manual $ms ms → learned correction ${newBias} ms (raw ~${ms - newBias})")
+                    } else {
+                        // No raw measurement yet: use this manual value as the target for the next one.
+                        autoManualTarget = ms
+                        autoLog("auto sync: manual $ms ms → will learn correction on the next measurement")
+                    }
+                    autoStable = 0
+                    autoNextAt = SystemClock.elapsedRealtime() + 2500
+                }
             }
             maybeAutoMeasure()
             main.postDelayed(this, SYNC_MS)
@@ -876,7 +901,15 @@ class CarScreen(
         autoMeasuring = true
         val gen = ++autoMeasureGen
         autoLog("auto sync: measuring")
-        web.evaluateJavascript("window.__atSync&&window.__atSync.measure($AUTO_MEAS_SEC)", null)
+        // Hint for the correlation search: the raw (pre-correction) delay we expect.
+        val votes = autoVotes.map { it.ms }
+        val lastRaw = prefs.syncLastRawMs
+        val hint = (when {
+            votes.isNotEmpty() -> medianInt(votes)
+            lastRaw >= 0 -> lastRaw
+            else -> prefs.syncDelayMs - prefs.syncBiasMs
+        }).coerceIn(0, 1000)
+        web.evaluateJavascript("window.__atSync&&window.__atSync.measure($AUTO_MEAS_SEC, $hint)", null)
         main.postDelayed({
             if (gen == autoMeasureGen && autoMeasuring) {
                 autoMeasuring = false
@@ -902,57 +935,71 @@ class CarScreen(
             autoLog("auto sync: no result ($err), retry in ${(autoNextAt - now) / 1000} s")
             return
         }
-        val ms = o.optInt("ms", -1)
+        val raw = o.optInt("ms", -1)
         val conf = o.optDouble("conf", 0.0)
         val ratio = o.optDouble("ratio", 0.0)
         val split = o.optBoolean("split", false)
         val ok = o.optBoolean("ok", false) || (conf >= 0.4 && split)
         val edge = o.optBoolean("edge", false)
-        if (ms < 0 || edge || !ok) {
+        if (raw < 0 || edge || !ok) {
             autoMiss++
             if (autoMiss >= 3) autoVotes.clear()
             autoNextAt = now + minOf(60000L, 3000L shl minOf(autoMiss - 1, 5))
-            autoLog("auto sync: unreliable ${ms} ms (conf=$conf ratio=$ratio split=$split), retry in ${(autoNextAt - now) / 1000} s")
+            autoLog("auto sync: unreliable ${raw} ms (conf=$conf ratio=$ratio split=$split), retry in ${(autoNextAt - now) / 1000} s")
             return
         }
         autoMiss = 0
+        if (autoManualTarget >= 0) {
+            val target = autoManualTarget
+            autoManualTarget = -1
+            prefs.syncBiasMs = target - raw
+            prefs.syncLastRawMs = raw
+            autoVotes.clear()
+            autoLog("auto sync: manual $target ms → learned correction ${target - raw} ms (raw $raw)")
+        }
+        val bias = prefs.syncBiasMs
+        // Values in the "applied" scale: corrected for what the microphone path adds.
+        val ms = (raw + bias).coerceIn(0, 1000)
         val current = prefs.syncDelayMs
-        // Votes expire after 2 minutes so stale measurements from a previous connection can't count.
+        // Votes are raw microphone values (expire after 2 minutes so a previous connection can't count).
         autoVotes.removeAll { now - it.at > 120_000L }
-        autoVotes.add(SyncVote(ms, now))
+        autoVotes.add(SyncVote(raw, now))
         while (autoVotes.size > 6) autoVotes.removeAt(0)
+        val rawMedian = medianInt(autoVotes.map { it.ms })
+        prefs.syncLastRawMs = rawMedian
+        val biasTag = if (bias != 0) " (raw $raw, correction $bias)" else ""
         var changed = false
         var pending = false
         if (Math.abs(ms - current) <= AUTO_NEAR_MS) {
-            val group = autoVotes.filter { Math.abs(it.ms - ms) <= AUTO_AGREE_MS }.map { it.ms }.sorted()
+            val group = autoVotes.filter { Math.abs(it.ms - raw) <= AUTO_AGREE_MS }.map { it.ms }.sorted()
             if (group.size >= 2) {
-                val med = medianInt(group)
+                val med = (medianInt(group) + bias).coerceIn(0, 1000)
                 if (Math.abs(med - current) > AUTO_FINE_MS) {
                     setDelayFromAuto(med)
                     autoVotes.clear(); autoVotes.addAll(group.map { SyncVote(it, now) })
                     autoStable = 0; changed = true
-                    autoLog("auto sync: tuned $current → $med ms (median of ${group.size})")
+                    autoLog("auto sync: tuned $current → $med ms (median of ${group.size})$biasTag")
                 } else {
-                    autoVotes.removeAll { v -> Math.abs(v.ms - current) > AUTO_NEAR_MS && now - v.at > 20_000L }
+                    autoVotes.removeAll { v -> Math.abs(v.ms + bias - current) > AUTO_NEAR_MS && now - v.at > 20_000L }
                     autoStable++
-                    autoLog("auto sync: confirmed $current ms (median ${medianInt(group)})")
+                    autoLog("auto sync: confirmed $current ms (median $med)$biasTag")
                 }
             } else {
                 autoStable++
-                autoLog("auto sync: confirmed $current ms ($ms)")
+                autoLog("auto sync: confirmed $current ms ($ms)$biasTag")
             }
         } else {
-            val cand = autoVotes.filter { Math.abs(it.ms - ms) <= AUTO_AGREE_MS }.map { it.ms }.sorted()
+            val cand = autoVotes.filter { Math.abs(it.ms - raw) <= AUTO_AGREE_MS }.map { it.ms }.sorted()
             if (cand.size >= 2) {
-                val med = medianInt(cand)
+                val med = (medianInt(cand) + bias).coerceIn(0, 1000)
                 autoVotes.clear(); autoVotes.addAll(cand.map { SyncVote(it, now) })
                 setDelayFromAuto(med)
                 autoStable = 0; changed = true
-                autoLog("auto sync: changed $current → $med ms (${cand.size} measurements)")
+                autoLog("auto sync: changed $current → $med ms (${cand.size} measurements)$biasTag")
             } else {
                 autoStable = 0
                 pending = true
-                autoLog("auto sync: candidate $ms ms (1/2), checking again")
+                autoLog("auto sync: candidate $ms ms (1/2)$biasTag, checking again")
             }
         }
         autoNextAt = now + when {
@@ -1950,9 +1997,10 @@ class CarScreen(
                 try { if (window.AutoTube && AutoTube.onSyncMeasured) AutoTube.onSyncMeasured(JSON.stringify(obj)); } catch (e) {}
               }
 
-              function measure(secs) {
+              function measure(secs, hintMs) {
                 if (measuring) return;
                 secs = Math.max(3, Math.min(15, +secs || 6));
+                var hint = (typeof hintMs === 'number' && isFinite(hintMs) && hintMs >= 0) ? hintMs : D;
                 if (!video || video.paused) { reportMeasured({ err: 'no video playing' }); return; }
                 var pl = document.querySelector('.html5-video-player');
                 if (pl && (pl.classList.contains('ad-showing') || pl.classList.contains('ad-interrupting'))) {
@@ -2000,7 +2048,7 @@ class CarScreen(
                   var env = micRes.env || [], allZero = env.length > 0, i;
                   for (i = 0; i < env.length; i++) if (env[i] !== 0) { allZero = false; break; }
                   if (allZero) { report({ err: 'microphone silenced' }); return; }
-                  var r = correlate(refE, epochOff + r0perf, env, micRes.t0, 2, D);
+                  var r = correlate(refE, epochOff + r0perf, env, micRes.t0, 2, hint);
                   if (r.err) { report({ err: r.err }); return; }
                   report(r);
                 }
@@ -2041,7 +2089,7 @@ class CarScreen(
                 },
                 get: function () { return D; },
                 refresh: function () { geomKey = ''; geomAt = 0; if (capturing) { place(); wake(); } },
-                measure: function (secs) { measure(secs); },
+                measure: function (secs, hint) { measure(secs, hint); },
                 _mic: function (res) { if (micCb) micCb(res); }
               };
               window.__atSync = api;

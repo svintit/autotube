@@ -465,8 +465,10 @@ class MainActivity : Activity() {
         val micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         autoSyncStatus.text = when {
             prefs.syncAuto && micOk -> "Auto lip sync is on: while a video plays, the phone listens through its " +
-                "microphone for a few seconds and adjusts the delay to match the car's speakers. Only loudness " +
-                "levels are kept in memory — nothing is recorded, saved or sent."
+                "microphone for a few seconds and adjusts the delay to match the car's speakers. Moving the " +
+                "slider while auto is on teaches it your correction" +
+                (if (prefs.syncBiasMs != 0) " (now ${if (prefs.syncBiasMs > 0) "+" else ""}${prefs.syncBiasMs} ms)" else "") +
+                ". Only loudness levels are kept in memory — nothing is recorded, saved or sent."
             prefs.syncAuto && !micOk -> "Microphone permission is missing, so auto lip sync can't measure. " +
                 "Turn the switch off and on to allow it."
             else -> "Auto lip sync is off: the slider above is used as a fixed delay. With a wireless adapter " +
