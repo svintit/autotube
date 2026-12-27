@@ -915,7 +915,7 @@ class CarScreen(
                 autoMeasuring = false
                 onAutoResult(org.json.JSONObject().put("err", "timeout"))
             }
-        }, (AUTO_MEAS_SEC + 14) * 1000L)
+        }, (AUTO_MEAS_SEC + 17) * 1000L)
     }
 
     /** Result of one measurement from the page: {ms, conf, ratio, ok, split} or {err}. */
@@ -927,12 +927,18 @@ class CarScreen(
         if (err.isNotEmpty()) {
             if (err == "microphone silenced") {
                 autoNextAt = now + 10000
+                autoLog("auto sync: no result ($err), retry in 10 s")
+            } else if (err == "video too quiet" || err == "recording too short") {
+                // Quiet intro or short pause: the page checks the loudness first (no microphone
+                // recording when silent), so look again soon — the delay is kept unchanged.
+                autoNextAt = now + 4000
+                autoLog("auto sync: $err, checking again in 4 s")
             } else {
                 autoMiss++
                 if (autoMiss >= 3) autoVotes.clear()
-                autoNextAt = now + minOf(60000L, 3000L shl minOf(autoMiss - 1, 5))
+                autoNextAt = now + minOf(20000L, 3000L shl minOf(autoMiss - 1, 3))
+                autoLog("auto sync: no result ($err), retry in ${(autoNextAt - now) / 1000} s")
             }
-            autoLog("auto sync: no result ($err), retry in ${(autoNextAt - now) / 1000} s")
             return
         }
         val raw = o.optInt("ms", -1)
@@ -944,7 +950,7 @@ class CarScreen(
         if (raw < 0 || edge || !ok) {
             autoMiss++
             if (autoMiss >= 3) autoVotes.clear()
-            autoNextAt = now + minOf(60000L, 3000L shl minOf(autoMiss - 1, 5))
+            autoNextAt = now + minOf(20000L, 3000L shl minOf(autoMiss - 1, 3))
             autoLog("auto sync: unreliable ${raw} ms (conf=$conf ratio=$ratio split=$split), retry in ${(autoNextAt - now) / 1000} s")
             return
         }
@@ -1002,11 +1008,13 @@ class CarScreen(
                 autoLog("auto sync: candidate $ms ms (1/2)$biasTag, checking again")
             }
         }
+        // Keep checking throughout playback, not only at the start: 10 s while settling, then
+        // 20–30 s once the delay is stable, so a shift mid-video is still tracked.
         autoNextAt = now + when {
             changed || pending -> 2500L
-            autoStable >= 4 -> 60000L
-            autoStable >= 2 -> 30000L
-            else -> 12000L
+            autoStable >= 4 -> 30000L
+            autoStable >= 2 -> 20000L
+            else -> 10000L
         }
     }
 
@@ -2054,7 +2062,7 @@ class CarScreen(
                 }
                 measuring = true;
                 micCb = function (res) { micRes = res || { err: 'empty reply' }; finish(); };
-                watchdog = setTimeout(function () { report({ err: 'timeout' }); }, secs * 1000 + 12000);
+                watchdog = setTimeout(function () { report({ err: 'timeout' }); }, secs * 1000 + 15000);
                 var src = ac.createMediaStreamSource(ref);
                 proc = ac.createScriptProcessor(4096, 1, 1);
                 proc.onaudioprocess = function (ev) {
@@ -2072,9 +2080,17 @@ class CarScreen(
                 src.connect(proc); proc.connect(mute); mute.connect(ac.destination);
                 ac.resume().then(function () {
                   if (finished) return;
-                  try { AutoTube.startMic(secs + 1.5); }
-                  catch (e) { report({ err: 'mic start failed' }); return; }
-                  timer = setTimeout(function () { refDone = true; finish(); }, secs * 1000);
+                  // Loudness sniff first (~0.8 s): a quiet intro / pause needs no microphone
+                  // recording at all, so we can retry cheaply until the video gets audible.
+                  timer = setTimeout(function () {
+                    if (finished) return;
+                    var loud = 0, i;
+                    for (i = 0; i < refE.length; i++) if (refE[i] > loud) loud = refE[i];
+                    if (loud < 0.003) { report({ err: 'video too quiet' }); return; }
+                    try { AutoTube.startMic(secs + 1.8); }
+                    catch (e) { report({ err: 'mic start failed' }); return; }
+                    timer = setTimeout(function () { refDone = true; finish(); }, secs * 1000);
+                  }, 800);
                 }).catch(function (e) { report({ err: 'audio start failed' }); });
               }
 
